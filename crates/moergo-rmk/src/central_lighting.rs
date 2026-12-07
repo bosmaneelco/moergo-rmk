@@ -546,8 +546,39 @@ const RESYNC_FAST_ATTEMPTS: u32 = 5;
 /// Retry cadence once the fast attempts are spent.
 const RESYNC_IDLE_BACKOFF: Duration = Duration::from_secs(20);
 /// How long the central waits before re-offering a transfer the split queue
-/// had no room for.
+/// had no room for, and between the waves of one snapshot.
 const SEND_BACKOFF: Duration = Duration::from_millis(50);
+
+/// A snapshot transaction part-way through being queued, one wave at a time
+/// (`split_lighting::snapshot_wave`).
+#[derive(Clone, Copy)]
+struct Streaming {
+    generation: u8,
+    revision: u32,
+    /// What the transaction carries: a change in them restarts it.
+    digests: rmk::host::ReplicaDigests,
+    /// The first packet not yet queued.
+    next: usize,
+    total: usize,
+}
+
+/// What one turn of snapshot replication did.
+enum SnapshotStep {
+    /// The commit is queued; wait for the peripheral's acknowledgement.
+    Queued(PendingAck),
+    /// Part of the transaction is queued; the rest follows once the queue drains.
+    Wave(Streaming),
+    /// Nothing could be queued now.
+    Refused,
+}
+
+/// What one turn of context replication did.
+enum ContextStep {
+    Queued(PendingAck),
+    /// The peripheral lacks this revision: it needs a whole snapshot.
+    NeedsSnapshot,
+    Refused,
+}
 pub const fn replication() -> CentralReplication {
     CentralReplication { generation: 0 }
 }
@@ -564,78 +595,106 @@ impl CentralReplication {
         Some(())
     }
 
-    async fn try_send_snapshot(&mut self) -> Option<PendingAck> {
-        Self::prepare_replica().await?;
-        self.queue_prepared_snapshot()
+    async fn send_snapshot(&mut self, streaming: Option<Streaming>) -> SnapshotStep {
+        if Self::prepare_replica().await.is_none() {
+            return SnapshotStep::Refused;
+        }
+        self.queue_snapshot_wave(streaming)
     }
 
+    /// Queue as much of the snapshot as the split queue has room for. A
+    /// transaction already under way continues where it stopped while the
+    /// state it carries is unchanged; otherwise a new one starts under a new
+    /// generation, and the peripheral drops the stale stage at its `Begin`.
     // Keep the large snapshot out of the replication future and its return values.
     #[inline(never)]
-    fn queue_prepared_snapshot(&mut self) -> Option<PendingAck> {
-        let snapshot = REPLICA_SLOT.take().ok()?;
+    fn queue_snapshot_wave(&mut self, streaming: Option<Streaming>) -> SnapshotStep {
+        let Ok(snapshot) = REPLICA_SLOT.take() else {
+            return SnapshotStep::Refused;
+        };
+        let batteries = crate::lighting::battery_statuses();
         let digests = crate::split_lighting::replica_digests(&snapshot);
-        self.generation = self.generation.wrapping_add(1);
-        if crate::split_lighting::try_queue_snapshot(
-            self.generation,
-            &snapshot,
-            crate::lighting::battery_statuses(),
-        ) {
-            Some(PendingAck {
-                generation: self.generation,
-                revision: snapshot.revision,
-                kind: TransferKind::FullSnapshot,
-                deadline: Instant::now() + ACK_TIMEOUT,
-                digests: Some(digests),
-            })
-        } else {
-            None
+        let current =
+            streaming.filter(|wave| wave.revision == snapshot.revision && wave.digests == digests);
+        let mut wave = match current {
+            Some(wave) => wave,
+            None => {
+                let Some(total) = crate::split_lighting::snapshot_packets(&snapshot, batteries)
+                else {
+                    return SnapshotStep::Refused;
+                };
+                self.generation = self.generation.wrapping_add(1);
+                Streaming {
+                    generation: self.generation,
+                    revision: snapshot.revision,
+                    digests,
+                    next: 0,
+                    total,
+                }
+            }
+        };
+        let queue = &rmk::split_app::SPLIT_APP_TX;
+        let room = queue.free_capacity();
+        if room == 0 {
+            return if wave.next == 0 {
+                SnapshotStep::Refused
+            } else {
+                SnapshotStep::Wave(wave)
+            };
         }
+        wave.next = crate::split_lighting::snapshot_wave(
+            wave.generation,
+            &snapshot,
+            batteries,
+            wave.next,
+            room,
+            |message| queue.try_send(message.encode()).is_ok(),
+        );
+        if wave.next < wave.total {
+            return SnapshotStep::Wave(wave);
+        }
+        SnapshotStep::Queued(PendingAck {
+            generation: wave.generation,
+            revision: wave.revision,
+            kind: TransferKind::FullSnapshot,
+            deadline: Instant::now() + ACK_TIMEOUT,
+            digests: Some(digests),
+        })
     }
 
-    async fn try_send_context_update(
-        &mut self,
-        last_acked_revision: Option<u32>,
-    ) -> Option<PendingAck> {
-        Self::prepare_replica().await?;
+    async fn try_send_context_update(&mut self, last_acked_revision: Option<u32>) -> ContextStep {
+        if Self::prepare_replica().await.is_none() {
+            return ContextStep::Refused;
+        }
         self.queue_prepared_context_update(last_acked_revision)
     }
 
     #[inline(never)]
-    fn queue_prepared_context_update(
-        &mut self,
-        last_acked_revision: Option<u32>,
-    ) -> Option<PendingAck> {
-        let snapshot = REPLICA_SLOT.take().ok()?;
-        self.generation = self.generation.wrapping_add(1);
-        let kind = if Some(snapshot.revision) == last_acked_revision {
-            let message = crate::split_lighting::Message::ContextUpdate {
-                generation: self.generation,
-                revision: snapshot.revision,
-                context: snapshot.context.into(),
-                batteries: crate::lighting::battery_statuses(),
-            }
-            .encode();
-            if rmk::split_app::SPLIT_APP_TX.try_send(message).is_err() {
-                return None;
-            }
-            TransferKind::ContextUpdate
-        } else {
-            if !crate::split_lighting::try_queue_snapshot(
-                self.generation,
-                &snapshot,
-                crate::lighting::battery_statuses(),
-            ) {
-                return None;
-            }
-            TransferKind::FullSnapshot
+    fn queue_prepared_context_update(&mut self, last_acked_revision: Option<u32>) -> ContextStep {
+        let Ok(snapshot) = REPLICA_SLOT.take() else {
+            return ContextStep::Refused;
         };
-        Some(PendingAck {
-            generation: self.generation,
+        if Some(snapshot.revision) != last_acked_revision {
+            return ContextStep::NeedsSnapshot;
+        }
+        let generation = self.generation.wrapping_add(1);
+        let message = crate::split_lighting::Message::ContextUpdate {
+            generation,
             revision: snapshot.revision,
-            kind,
+            context: snapshot.context.into(),
+            batteries: crate::lighting::battery_statuses(),
+        }
+        .encode();
+        if rmk::split_app::SPLIT_APP_TX.try_send(message).is_err() {
+            return ContextStep::Refused;
+        }
+        self.generation = generation;
+        ContextStep::Queued(PendingAck {
+            generation,
+            revision: snapshot.revision,
+            kind: TransferKind::ContextUpdate,
             deadline: Instant::now() + ACK_TIMEOUT,
-            digests: (kind == TransferKind::FullSnapshot)
-                .then(|| crate::split_lighting::replica_digests(&snapshot)),
+            digests: None,
         })
     }
 }
@@ -672,6 +731,9 @@ impl Runnable for CentralReplication {
         // dead queue forever, which is exactly how the peripheral's replicated
         // context froze for good.
         let mut retry_at: Option<Instant> = None;
+        // A snapshot part-way through being queued: its remaining waves go
+        // before anything else is replicated.
+        let mut streaming: Option<Streaming> = None;
 
         loop {
             if retry_at.is_some_and(|at| at <= Instant::now()) {
@@ -679,26 +741,43 @@ impl Runnable for CentralReplication {
             }
             if link_up
                 && awaiting_ack.is_none()
-                && (full_dirty || context_dirty)
+                && (full_dirty || context_dirty || streaming.is_some())
                 && retry_at.is_none()
                 && health != ReplicationHealth::Halted
             {
-                let pending = if full_dirty {
-                    self.try_send_snapshot().await
-                } else {
-                    self.try_send_context_update(last_acked_revision).await
-                };
-                match pending {
-                    Some(pending) => {
-                        if let Some(digests) = pending.digests {
-                            expected_digests = Some(digests);
+                if full_dirty || streaming.is_some() {
+                    // A change during the waves is caught by the snapshot's
+                    // digests, so the flag can be cleared before each one.
+                    full_dirty = false;
+                    match self.send_snapshot(streaming.take()).await {
+                        SnapshotStep::Queued(pending) => {
+                            expected_digests = pending.digests;
+                            awaiting_ack = Some(pending);
+                            context_dirty = false;
+                            health = ReplicationHealth::Resynchronizing;
                         }
-                        awaiting_ack = Some(pending);
-                        full_dirty = false;
-                        context_dirty = false;
-                        health = ReplicationHealth::Resynchronizing;
+                        SnapshotStep::Wave(wave) => {
+                            streaming = Some(wave);
+                            retry_at = Some(Instant::now() + SEND_BACKOFF);
+                        }
+                        SnapshotStep::Refused => {
+                            full_dirty = true;
+                            retry_at = Some(Instant::now() + SEND_BACKOFF);
+                        }
                     }
-                    None => retry_at = Some(Instant::now() + SEND_BACKOFF),
+                } else {
+                    match self.try_send_context_update(last_acked_revision).await {
+                        ContextStep::Queued(pending) => {
+                            awaiting_ack = Some(pending);
+                            context_dirty = false;
+                            health = ReplicationHealth::Resynchronizing;
+                        }
+                        ContextStep::NeedsSnapshot => {
+                            full_dirty = true;
+                            retry_at = Some(Instant::now());
+                        }
+                        ContextStep::Refused => retry_at = Some(Instant::now() + SEND_BACKOFF),
+                    }
                 }
             }
 
@@ -708,7 +787,7 @@ impl Runnable for CentralReplication {
                     awaiting_ack: awaiting_ack.is_some(),
                     generation: self.generation,
                     link_up,
-                    durable_dirty: full_dirty,
+                    durable_dirty: full_dirty || streaming.is_some(),
                     context_dirty,
                     health,
                     expected_digests,
@@ -755,6 +834,7 @@ impl Runnable for CentralReplication {
                     link_up = up;
                     failed_attempts = 0;
                     awaiting_ack = None;
+                    streaming = None;
                     // Replicate directly on reconnect. Probing first observes the
                     // peripheral's necessarily stale pre-sync digest and feeds a
                     // full-resync loop that can starve the hardware watchdog.
