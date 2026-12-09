@@ -581,3 +581,175 @@ fn diagnostics_only_enter_an_empty_response_queue() {
 
 #[path = "../../moergo-rmk/src/lighting_preferences.rs"]
 mod lighting_preferences;
+
+/// A right half lit on every key of four layers (all 160 scene cells), with
+/// a rule on each of its keys: far more packets than the split queue holds.
+fn right_half_lit() -> StandardReplicaState<64, 160, 200> {
+    let mut scenes = SceneTable::new();
+    for layer in 0..4u8 {
+        for slot in lighting::LEDS_PER_HALF..lighting::TOTAL_LEDS {
+            scenes
+                .set(SceneTableCell {
+                    layer,
+                    slot: LedSlot(slot as u16),
+                    effect: solid(slot as u16, layer * 40, None).effect,
+                })
+                .unwrap();
+        }
+    }
+    let mut rules = RuntimeConditionalSceneTable::new();
+    for slot in lighting::LEDS_PER_HALF..lighting::TOTAL_LEDS {
+        rules
+            .push(RuntimeConditionalSceneCell {
+                conditions: ConditionSet {
+                    layer: Some(LayerCondition {
+                        layer: 1,
+                        active: true,
+                    }),
+                    ..ConditionSet::default()
+                },
+                slot: LedSlot(slot as u16),
+                effect: solid(slot as u16, 7, None).effect,
+            })
+            .unwrap();
+    }
+    replica(OverlayBatch::new(), scenes, rules)
+}
+
+/// The tables a snapshot carries to the right half: what the waves must deliver intact.
+fn tables(snapshot: &StandardReplicaState<64, 160, 200>) -> (u32, u32, u32, u32) {
+    let digests = split_lighting::replica_digests(snapshot);
+    (
+        digests.revision,
+        digests.overlay,
+        digests.scenes,
+        digests.conditional_scenes,
+    )
+}
+
+/// Send one snapshot in waves of at most `room` packets, each delivered to
+/// the peripheral's stage before the next is queued, and return what the
+/// peripheral commits and how many waves it took.
+fn deliver_in_waves(
+    snapshot: &StandardReplicaState<64, 160, 200>,
+    room: usize,
+) -> (Option<StandardReplicaState<64, 160, 200>>, usize) {
+    let total = split_lighting::snapshot_packets(snapshot, BatteryPair::UNAVAILABLE).unwrap();
+    let mut stage = SnapshotStage::new();
+    let (mut next, mut waves, mut committed) = (0, 0, None);
+    while next < total {
+        let mut wave = Vec::new();
+        next = split_lighting::snapshot_wave(
+            3,
+            snapshot,
+            BatteryPair::UNAVAILABLE,
+            next,
+            room,
+            |message| {
+                wave.push(message.encode());
+                true
+            },
+        );
+        waves += 1;
+        for data in wave {
+            // Unrelated traffic between waves is ignored by the stage.
+            assert!(
+                stage
+                    .apply(Message::EffectHit { slot: LedSlot(41) })
+                    .is_none()
+            );
+            if let Some((_, snapshot, _)) = stage.apply(Message::decode(data).unwrap()) {
+                committed = Some(snapshot);
+            }
+        }
+    }
+    (committed, waves)
+}
+
+#[test]
+fn a_snapshot_larger_than_the_split_queue_reaches_the_peripheral_in_waves() {
+    let snapshot = right_half_lit();
+    let queue = rmk::split_app::SPLIT_APP_TX.capacity();
+    let total = split_lighting::snapshot_packets(&snapshot, BatteryPair::UNAVAILABLE).unwrap();
+    // 7 framing packets, 160 scene cells and 40 rules on the right half.
+    assert_eq!(total, 7 + 160 + 40);
+    assert!(
+        total > queue,
+        "the case the all-at-once send refused forever"
+    );
+
+    let (committed, waves) = deliver_in_waves(&snapshot, queue);
+    assert_eq!(waves, 2);
+    let committed = committed.expect("the peripheral commits the whole snapshot");
+    assert_eq!(tables(&committed), tables(&snapshot));
+}
+
+#[test]
+fn each_wave_continues_where_the_last_stopped() {
+    let snapshot = right_half_lit();
+    let (committed, waves) = deliver_in_waves(&snapshot, 5);
+    assert_eq!(waves, (7 + 160 + 40usize).div_ceil(5));
+    assert_eq!(tables(&committed.expect("committed")), tables(&snapshot));
+}
+
+#[test]
+fn a_small_snapshot_still_goes_in_one_wave() {
+    let snapshot = replica(
+        OverlayBatch::new(),
+        SceneTable::new(),
+        RuntimeConditionalSceneTable::new(),
+    );
+    let (committed, waves) = deliver_in_waves(&snapshot, rmk::split_app::SPLIT_APP_TX.capacity());
+    assert_eq!(waves, 1);
+    assert!(committed.is_some());
+}
+
+#[test]
+fn a_refused_packet_ends_the_wave_not_the_transaction() {
+    let snapshot = right_half_lit();
+    let mut accepted = 0;
+    let next =
+        split_lighting::snapshot_wave(3, &snapshot, BatteryPair::UNAVAILABLE, 0, 112, |_| {
+            accepted += 1;
+            accepted <= 10
+        });
+    assert_eq!(
+        next, 10,
+        "the wave stops at the first refusal and resumes from it"
+    );
+    assert_eq!(
+        split_lighting::snapshot_wave(3, &snapshot, BatteryPair::UNAVAILABLE, next, 0, |_| true),
+        next
+    );
+}
+
+#[test]
+fn a_new_generation_mid_stream_replaces_the_stale_stage() {
+    let snapshot = right_half_lit();
+    let mut stage = SnapshotStage::new();
+    let mut first = Vec::new();
+    split_lighting::snapshot_wave(3, &snapshot, BatteryPair::UNAVAILABLE, 0, 50, |message| {
+        first.push(message);
+        true
+    });
+    for message in first {
+        assert!(stage.apply(message).is_none());
+    }
+    let mut committed = None;
+    split_lighting::snapshot_wave(
+        4,
+        &snapshot,
+        BatteryPair::UNAVAILABLE,
+        0,
+        usize::MAX,
+        |message| {
+            if let Some(done) = stage.apply(message) {
+                committed = Some(done);
+            }
+            true
+        },
+    );
+    let (generation, staged, _) = committed.expect("the restarted transaction commits");
+    assert_eq!(generation, 4);
+    assert_eq!(tables(&staged), tables(&snapshot));
+}

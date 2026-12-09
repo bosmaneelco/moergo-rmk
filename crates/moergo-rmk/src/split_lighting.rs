@@ -1783,45 +1783,63 @@ fn walk_snapshot(
     })
 }
 
-/// Queue one complete snapshot. The staged peripheral state remains invisible
-/// unless every packet lands and the final commit is applied.
-///
-/// The whole transaction is reserved before a single packet is enqueued. A
-/// partial fill used to be worse than useless: aborting at the tail left the
-/// queue exactly full, so the very next attempt aborted immediately as well,
-/// and the central's retry refilled the queue faster than the peripheral could
-/// drain it. That fixed point never released, and because no `Commit` ever
-/// reached the peripheral its replicated lighting context froze for good.
-/// Refusing early instead lets the residue drain monotonically while the
-/// central backs off.
-pub fn try_queue_snapshot(
-    generation: u8,
+/// How many packets one snapshot transaction takes, or `None` when the
+/// peripheral could not stage it at all.
+pub fn snapshot_packets(
     snapshot: &StandardReplicaState<OVERLAY_CAPACITY, SCENE_CAPACITY, RULE_CAPACITY>,
     batteries: BatteryPair,
-) -> bool {
+) -> Option<usize> {
     let counts = snapshot_counts(snapshot);
     if counts.overlay_cells > LEDS_PER_HALF
         || counts.scene_cells > SCENE_CAPACITY
         || counts.conditional_scene_cells > RULE_CAPACITY
     {
-        return false;
+        return None;
     }
     let mut packets = 0usize;
-    walk_snapshot(generation, snapshot, batteries, &counts, |_| {
+    walk_snapshot(0, snapshot, batteries, &counts, |_| {
         packets += 1;
         true
     });
-    if rmk::split_app::SPLIT_APP_TX.free_capacity() < packets {
-        return false;
-    }
-    // The reservation above already guarantees room, and this walk yields to
-    // nothing that could take a slot away. Honouring a refusal anyway keeps
-    // the abort behaviour if that ever stops being true.
+    Some(packets)
+}
+
+/// Hand packets `from..` of one snapshot transaction to `send`, at most
+/// `room` of them, and return the index of the first packet not sent: the
+/// transaction's length once the commit has gone.
+///
+/// A transaction is sent in waves rather than all at once. Its length grows
+/// with the right half's lit keys and rules (up to `SCENE_CAPACITY` scene
+/// cells and twice `RULE_CAPACITY` rule packets), which can be far more than
+/// the split queue holds; reserving the whole transaction up front meant one
+/// that did not fit was refused forever, and the peripheral kept its old
+/// lights. The packets are the same and in the same order, so the
+/// peripheral's staging (which shows nothing until the commit, ignores other
+/// traffic and has no deadline) is unchanged. Each wave continues where the
+/// last stopped; a refusal by `send` ends a wave, never the transaction, so a
+/// full queue cannot leave a partial fill to be retried from the start.
+pub fn snapshot_wave(
+    generation: u8,
+    snapshot: &StandardReplicaState<OVERLAY_CAPACITY, SCENE_CAPACITY, RULE_CAPACITY>,
+    batteries: BatteryPair,
+    from: usize,
+    room: usize,
+    mut send: impl FnMut(Message) -> bool,
+) -> usize {
+    let counts = snapshot_counts(snapshot);
+    let mut next = 0usize;
     walk_snapshot(generation, snapshot, batteries, &counts, |message| {
-        rmk::split_app::SPLIT_APP_TX
-            .try_send(message.encode())
-            .is_ok()
-    })
+        if next < from {
+            next += 1;
+            return true;
+        }
+        if next - from >= room || !send(message) {
+            return false;
+        }
+        next += 1;
+        true
+    });
+    next
 }
 
 struct Stage {
